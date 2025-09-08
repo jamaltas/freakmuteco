@@ -1,20 +1,18 @@
 mod bessel_functions_gsl;
-// Assume bessel_i1_scaled_fast is available from the module above
 
 mod interp_zero_alloc;
-// Assume interp_zero_alloc and InterpMode are available from the module above
 
 use bessel_functions_gsl::{bessel_i1_scaled_fast};
 use interp_zero_alloc::{interp_zero_alloc, InterpMode};
 
-use ndarray::{Array, Array1, Array2, Array3, Array4, Array5, Axis, Zip};
+use ndarray::{Array, Array1, Array2, Array3, Array4, Array5, Axis};
 use rayon::prelude::*;
 use std::error::Error;
 use std::time::Instant;
 use quadrature::integrate;
+use fastapprox::faster;
 
 // --- Data Structures for Organization ---
-
 /// Holds all the fixed configuration parameters for the simulation.
 struct AppConfig {
     taumin: f32,
@@ -23,6 +21,7 @@ struct AppConfig {
     c: f32,
     lam: f32,
     nu: f32,
+    tau_lam: f32,
     rd: f32,
     smin: f32,
     smax: f32,
@@ -50,6 +49,7 @@ struct Grids {
 /// Holds pre-computed arrays that don't change during the main iteration.
 struct PrecomputedData {
     logpriors: Array1<f32>,
+    logpriortau: Array1<f32>,
     logpriorm: Array1<f32>,
     kap: f32,
 }
@@ -78,6 +78,7 @@ fn setup_config() -> AppConfig {
         c: 2.0,
         lam: 0.1,
         nu: 0.3,
+        tau_lam: 50.0,
         rd: 1.0,
         smin: 0.01,
         smax: 0.25,
@@ -85,10 +86,10 @@ fn setup_config() -> AppConfig {
         dtau: 4.0,
         xcmin: 0.6,
         xcmax: 0.8,
-        dxc: 0.025,
+        dxc: 0.1,
         mmin: 0.5,
         mmax: 2.0,
-        dm: 0.125,
+        dm: 0.5,
         niter: 4,
     }
 }
@@ -134,7 +135,10 @@ fn precompute_data(grids: &Grids, config: &AppConfig) -> PrecomputedData {
 
     let logpriorm = grids.ms.mapv(|m| -m / config.nu + (config.dm * config.dxc * m / (config.nu.powi(2) * (config.xcmax - config.xcmin))).ln());
     
-    PrecomputedData { logpriors, logpriorm, kap: 2.5 }
+    // This penalizes later establishment times. 
+    let logpriortau = grids.taus.mapv(|tau| -tau / config.tau_lam);
+
+    PrecomputedData { logpriors, logpriortau, logpriorm, kap: 2.5 }
 }
 
 /// Calculates the initial guess for the mean fitness `sbi` on the coarse grid `t`.
@@ -296,9 +300,6 @@ let bkn = reads.dot(&eer);
     let mut exps = Array4::<f32>::zeros((km, ls, lxc, lm));
     let mut expsne = Array2::<f32>::zeros((km, ls));
     
-    //let taumin_idx = -config.taumin as usize;
-
-    // REPLACEMENT STARTS HERE
     (0..ls).into_iter().for_each(|i| {
         // Manually get the mutable slice for each array at index `i` along Axis(1)
         let mut exps_i = exps.index_axis_mut(Axis(1), i);
@@ -476,8 +477,6 @@ fn update_mean_fitness_and_ancestry(
 
     let mut nsbi = Array1::zeros(kmfine);
     let mut nancf = Array1::zeros(kmfine);
-    
-    //let taumin_idx = -config.taumin as usize;
 
     for k in 1..kmfine {
         let tfine_k = grids.tfine[k];
@@ -547,6 +546,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let grids = setup_grids(&config);
     
     let mut reads = read_csv_to_ndarray("eco15/simu_3_EvoSimulation_Read_Number.csv")?;
+    //let mut reads = read_csv_to_ndarray("eco15/simu_EvoSimulation_Bottleneck_Cell_Number.csv")?;
     let r = preprocess_reads(&mut reads);
     
     let precomputed = precompute_data(&grids, &config);
@@ -598,16 +598,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut writer = csv::Writer::from_path("sbmat_results.csv")?;
     for row in sbmat.rows() {
-        // The writer's `write_record` method expects an iterator of strings.
-        // We convert each f32 in the row to a String.
         writer.write_record(row.iter().map(|&val| val.to_string()))?;
     }
     writer.flush()?;
 
     let mut writer = csv::Writer::from_path("ancmat_results.csv")?;
     for row in ancmat.rows() {
-        // The writer's `write_record` method expects an iterator of strings.
-        // We convert each f32 in the row to a String.
         writer.write_record(row.iter().map(|&val| val.to_string()))?;
     }
     writer.flush()?;
@@ -662,14 +658,7 @@ fn median(data: &mut [f32]) -> f32 {
     else { data[mid] }
 }
 
-fn trapezoidal_rule<F: Fn(f32) -> f32>(f: F, a: f32, b: f32, n: usize) -> f32 {
-    if (a - b).abs() < 1e-9 { return 0.0; }
-    let h = (b - a) / (n as f32);
-    let mut sum = 0.5 * (f(a) + f(b));
-    for i in 1..n { sum += f(a + (i as f32) * h); }
-    sum * h
-}
-
+#[inline(always)]
 fn bk_a(l: usize, k: usize, i: usize, j: usize, n: usize, ll: usize, reads: &Array2<f32>, iter_data: &IterationData) -> f32 {
     let reads_lk_minus_1 = reads[[l, k - 1]];
     let rmu_val = iter_data.rmu[[k, i, j, n, ll]]; 
@@ -684,14 +673,18 @@ fn bk_ane(l: usize, k: usize, i: usize, j: usize, reads: &Array2<f32>, iter_data
 
 #[inline(always)]
 fn logexpi(r: f32, bk: f32, kappa: f32) -> f32 {
-    if r <= 0.0 || bk <= 0.0 { return -1e10; } // Guard against invalid inputs
     let x = 2.0 * (r * bk).sqrt() / kappa;
-    let bessel_term = bessel_i1_scaled_fast(x);
+    let log_bessel_term: f32;
+    if x > 5.0 {
+        log_bessel_term = -0.9189 - (0.5)*faster::ln(x);
+    } else {
+        log_bessel_term = faster::ln(bessel_i1_scaled_fast(x));
+    }
 
-    - (kappa * (1.0 - (-bk / kappa).exp())).ln() 
-    + 0.5 * (bk / r).ln() 
+    - faster::ln(kappa * (1.0 - faster::exp(-bk / kappa))) 
+    + 0.5 * faster::ln(bk / r) 
     - (r + bk) / kappa 
-    + bessel_term.ln() 
+    + log_bessel_term 
     + x
 }
 
@@ -705,6 +698,7 @@ fn logp_n(l: usize, reads: &Array2<f32>, bkn: &Array2<f32>, kap: f32) -> f32 {
     }).sum()
 }
 
+/*
 fn logp_a(l: usize, i: usize, j: usize, n:usize, ll:usize, reads: &Array2<f32>, precomputed: &PrecomputedData, iter_data: &IterationData) -> f32 {
     let km = reads.shape()[1];
     let mut logp = precomputed.logpriors[i] + precomputed.logpriorm[ll];
@@ -717,10 +711,45 @@ fn logp_a(l: usize, i: usize, j: usize, n:usize, ll:usize, reads: &Array2<f32>, 
     }
     logp
 }
+*/
 
+fn logp_a(l: usize, i: usize, j: usize, n:usize, ll:usize, reads: &Array2<f32>, precomputed: &PrecomputedData, iter_data: &IterationData) -> f32 {
+    let km = reads.shape()[1];
+    
+    // UPDATED: Replaced logpriorm with logpriortau
+    let mut logp = precomputed.logpriors[i] + precomputed.logpriortau[j] + precomputed.logpriorm[ll];
+    
+    let r_vals = reads.row(l);
+
+    logp += logexpi(r_vals[0], r_vals[0], precomputed.kap);
+    for k in 1..km {
+        let bk_val = bk_a(l, k, i, j, n, ll, reads, iter_data);
+        logp += logexpi(r_vals[k], bk_val, precomputed.kap);
+    }
+    logp
+}
+
+/*
 fn logp_ane(l: usize, i: usize, j: usize, reads: &Array2<f32>, precomputed: &PrecomputedData, iter_data: &IterationData) -> f32 {
     let km = reads.shape()[1];
     let mut logp = precomputed.logpriors[i];
+    let r_vals = reads.row(l);
+    
+    logp += logexpi(r_vals[0], r_vals[0], precomputed.kap);
+    for k in 1..km {
+        let bk_val = bk_ane(l, k, i, j, reads, iter_data);
+        logp += logexpi(r_vals[k], bk_val, precomputed.kap);
+    }
+    logp
+}
+*/
+
+fn logp_ane(l: usize, i: usize, j: usize, reads: &Array2<f32>, precomputed: &PrecomputedData, iter_data: &IterationData) -> f32 {
+    let km = reads.shape()[1];
+    
+    // UPDATED: Added the logpriortau term here too
+    let mut logp = precomputed.logpriors[i] + precomputed.logpriortau[j];
+
     let r_vals = reads.row(l);
     
     logp += logexpi(r_vals[0], r_vals[0], precomputed.kap);

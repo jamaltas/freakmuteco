@@ -126,7 +126,7 @@ make_scatter_plot(axes[0], muta[enz, 0], mutia[enz, 0], muta[nenz, 0], mutia[nen
 
 # Subplot 2: True tau vs Inferred tau
 make_scatter_plot(axes[1], muta[enz, 1], mutia[enz, 1], muta[nenz, 1], mutia[nenz, 1],
-                  emsizes, nemsizes, [taumin, taumax], [taumin, taumax], r'True $\tau$', r'Inferred $\tau$')
+                  emsizes, nemsizes, [taumin-5, taumax], [taumin-5, taumax], r'True $\tau$', r'Inferred $\tau$')
 
 # Subplot 3: Effective Fitness s_e
 # First, calculate the s_e values
@@ -145,20 +145,19 @@ fig.legend(handles, labels, loc='upper center', ncol=2, bbox_to_anchor=(0.5, 0.9
 plt.tight_layout(rect=[0, 0.03, 1, 0.9])
 
 
-# ### NEWLY ADDED FIGURE ###
-# Figure 2: Combined m and x_c plots
+# Figure 3: Combined m and x_c plots
 fig2, (ax_m, ax_xc) = plt.subplots(1, 2, figsize=(12, 6))
 fig2.suptitle("Inferred vs. True Ecology Parameters", fontsize=16)
 
 # Subplot 1 (g3): True m vs Inferred m
 # Julia: muta[...,7], mutia[...,4] -> Python: muta[...,6], mutia[...,3]
 make_scatter_plot(ax_m, muta[enz, 6], mutia[enz, 3], muta[nenz, 6], mutia[nenz, 3],
-                  emsizes, nemsizes, [0, 2.1], [0, 2.1], r'True $m$', r'Inferred $m$')
+                  emsizes, nemsizes, [-0.1, 2.1], [-0.1, 2.1], r'True $m$', r'Inferred $m$')
 
 # Subplot 2 (g4): True x_c vs Inferred x_c
 # Julia: muta[...,6], mutia[...,3] -> Python: muta[...,5], mutia[...,2]
 make_scatter_plot(ax_xc, muta[enz, 5], mutia[enz, 2], muta[nenz, 5], mutia[nenz, 2],
-                  emsizes, nemsizes, [0.5, 1.0], [0.5, 1.0], r'True $x_c$', r'Inferred $x_c$')
+                  emsizes, nemsizes, [-0.1, 1.0], [-0.1, 1.0], r'True $x_c$', r'Inferred $x_c$')
 
 # Create a shared legend for this figure as well
 handles2, labels2 = ax_m.get_legend_handles_labels()
